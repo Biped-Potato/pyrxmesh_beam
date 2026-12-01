@@ -8,6 +8,36 @@ namespace py = pybind11;
 using namespace rxmesh;
 using namespace pyrxmesh;
 
+void update_stiffness(
+    py::object mesh_obj,
+    py::object stiffness_obj,
+    py::object psi_obj,
+    py::object inner_grad_obj,
+    py::object stiffness_grad_obj
+) {
+    auto stiffness = pyrxmesh::face_attribute<T>(stiffness_obj);
+    auto inner_gradient = pyrxmesh::vertex_attribute<T>(inner_grad_obj);
+    auto stiffness_gradient = pyrxmesh::face_attribute<T>(stiffness_grad_obj);
+    auto psi = pyrxmesh::vertex_attribute<T>(psi_obj);
+
+    pyrxmesh::for_each<Op::FV, 256>(
+        mesh_obj, 
+        [stiffness, inner_gradient, stiffness_gradient, psi] __device__ (const FaceHandle& fh, const VertexIterator & iter) mutable {
+            T stiffness_t = expf(stiffness(fh, 0));
+
+            const VertexHandle v0 = iter[0];
+            const VertexHandle v1 = iter[1];
+            const VertexHandle v2 = iter[2];
+            
+            T partial_0 = inner_gradient.to_eigen<3>(v0).dot(psi.to_eigen<3>(v0)) * stiffness_t;
+            T partial_1 = inner_gradient.to_eigen<3>(v1).dot(psi.to_eigen<3>(v1)) * stiffness_t;
+            T partial_2 = inner_gradient.to_eigen<3>(v2).dot(psi.to_eigen<3>(v2)) * stiffness_t;
+            
+            stiffness_gradient(fh, 0) = stiffness_gradient(fh, 0) + partial_0 + partial_1 + partial_2;
+        }
+    );
+}
+
 void compute_rest_shape(py::object mesh_obj,
                           py::object coords_obj,
                           py::object rest_coords_obj)
@@ -52,8 +82,11 @@ void compute_rest_shape(py::object mesh_obj,
         });
 }
 
+constexpr bool WithHessian = true;
+constexpr bool ProjectHessian = true;
+
 using Problem =
-    diff::ScalarGradientProblem<T, 3, VertexHandle>;
+    diff::ScalarGradientProblem<T, 3, VertexHandle, WithHessian, ProjectHessian>;
 
 void add_terms(Problem& problem, py::object rest_coords_obj, py::object stiffness_obj){
     auto rest_shape  = pyrxmesh::face_attribute<T>(rest_coords_obj);
@@ -105,7 +138,7 @@ void add_terms(Problem& problem, py::object rest_coords_obj, py::object stiffnes
             // Compute symmetric Dirichlet energy
             Eigen::Matrix<ActiveT, 2, 2> J = M * Mr.inverse();
 
-            ActiveT res = stiffness(fh, 0) * A * (J.squaredNorm() + J.inverse().squaredNorm());
+            ActiveT res = expf(stiffness(fh, 0)) * A * (J.squaredNorm() + J.inverse().squaredNorm());
 
             return res;
         });
@@ -125,6 +158,16 @@ std::shared_ptr<diff::ScalarEnergyBase> make_energy(
 PYBIND11_MODULE(_pyrxmesh_beam, m)
 {
     pyrxmesh::require_compatible_runtime(m);
+    m.def(
+        "update_stiffness",
+        &update_stiffness,
+        py::arg("mesh"),
+        py::arg("stiffness"),
+        py::arg("psi"),
+        py::arg("inner_grad"),
+        py::arg("stiffness_grad")
+    );
+
     m.def(
         "compute_rest_shape",
         &compute_rest_shape,

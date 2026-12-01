@@ -33,4 +33,5 @@ def generate_beam(num_vertices_x, num_vertices_y, spacing) -> tuple[NDArray[np.f
         for x in range(num_vertices_x - 1):
             create_top_triangle(x,y)
             create_bottom_triangle(x,y)
+            
     return (vertices,faces)
