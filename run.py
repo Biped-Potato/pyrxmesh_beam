@@ -23,8 +23,8 @@ def main()->None:
     torch.cuda.set_device(0)
     ps.init()
 
-    beam_width = 3
-    beam_height = 3
+    beam_width = 10
+    beam_height = 2
     beam_spacing = 1.0
 
     anim_offset = 10.0
@@ -192,9 +192,9 @@ def main()->None:
         solver.factorize()
         psi = solver.solve()
         
-        psi_residual = (torch.matmul(psi,hessian_t) - partial_f_u).norm() / partial_f_u.norm()
-        print(psi_residual)
-
+        psi_residual = float((torch.matmul(psi,hessian_t) - partial_f_u).norm() / partial_f_u.norm())
+        print("psi error:", psi_residual)
+        
         # 1 x 3n
         psi = psi.T
         #psi_correct = psi_correct.T
@@ -207,8 +207,33 @@ def main()->None:
         psi_attr.from_torch_copy(psi, target="device")
         inner_gradient_attr.from_torch_copy(gradient, target="device")
         stiffness_gradient = stiffness_gradient_attr.to_torch()
+        stiffness_gradient.zero_()
 
         pyrxmesh_beam.update_stiffness(mesh, stiffness_attr, psi_attr, inner_gradient_attr, stiffness_gradient_attr)
+
+        psi_1d = psi.reshape(-1)
+        partial_r_x_cpu = torch.zeros((3 * beam_width * beam_height, stiffness_gradient.shape[0]),device=psi_1d.device)
+
+        #vertex indices in every face
+        # T x 3
+        faces_lin = torch.as_tensor(mesh.faces().astype(np.int64), device=partial_r_x_cpu.device)
+        # T
+        stiffness_reshaped = torch.exp(stiffness.reshape(-1))
+
+        # build matrix explicitly
+        for f in range(stiffness_reshaped.shape[0]):
+            for c in range(3):
+                v = faces_lin[f, c]
+                for d in range(3):
+                    partial_r_x_cpu[3*v + d, f] = stiffness_reshaped[f] * gradient[v, d]
+
+        stiffness_gradient_correct = torch.matmul(psi_1d,partial_r_x_cpu)
+        stiffness_gradient_correct = stiffness_gradient_correct.unsqueeze(-1)
+
+        print("psi ", psi_1d)
+        print("partial_r_x_cpu", partial_r_x_cpu)
+        print("stiffness_gradient_correct: ", stiffness_gradient_correct)
+        print("stiffness_gradient: ", stiffness_gradient)
 
         lr = 1e-10
         #print(stiffness_gradient)
