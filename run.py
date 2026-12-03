@@ -149,6 +149,7 @@ def main()->None:
     solver = DirectSolver(hessian_t, partial_f_u, options=options)
     solver.plan()
 
+    run_tests = False
 
     for i in range(outer_iterations):
         final_time, final_energy = simulate(inner_iterations)
@@ -159,41 +160,41 @@ def main()->None:
             (-1,)
         ))
 
-        loss = energy.evaluate(coordinates,derivatives=2)
+        loss = energy.evaluate(coordinates, derivatives=2)
         gradient = energy.gradient_snapshot().to_torch("device")
         hessian_rx = energy.hessian_view
         
         # 3n x 3n
         hessian_t = hessian_rx.to_torch("device")
 
-        #hessian_dense = hessian_t.to_dense()
-        #psi_correct = torch.linalg.solve(hessian_dense, partial_f_u)
+        if run_tests:
+            #z values are zeroed and so are x, y and z for fixed vertices
+            free_mask_3D = torch.stack([free_mask, free_mask, torch.zeros_like(free_mask)], 1).reshape(-1)
 
-        #z values are zeroed and so are x, y and z for fixed vertices
-        free_mask_3D = torch.stack([free_mask,free_mask, torch.zeros_like(free_mask)], 1).reshape(-1)
+            #col, row tell which row and column a value is in respectively
+            crow, col = hessian_t.crow_indices(), hessian_t.col_indices()
+            #extract row indices from csr
+            row = torch.repeat_interleave(torch.arange(hessian_t.shape[0], device=crow.device), crow[1:] - crow[:-1])
 
-        #col, row tell which row and column a value is in respectively
-        crow, col = hessian_t.crow_indices(), hessian_t.col_indices()
-        row = torch.repeat_interleave(torch.arange(hessian_t.shape[0], device=crow.device), crow[1:] - crow[:-1])
+            #if either row or column for a value is fixed, zero it
+            fixed = ~free_mask_3D[row] | ~free_mask_3D[col]
+            fixed_diag  = fixed & (row == col)
 
-        #if either row or column for a value is fixed, zero it
-        fixed = ~free_mask_3D[row] | ~free_mask_3D[col]
-        fixed_diag  = fixed & (row == col)
-
-        def clean_equation():
-            v = hessian_t.values()
-            v[fixed] = 0.0
-            #this is needed to make the equation non-singular
-            v[fixed_diag] = 1.0
-            partial_f_u[~free_mask_3D] = 0.0
-        
-        clean_equation()
+            def clean_equation():
+                v = hessian_t.values()
+                v[fixed] = 0.0
+                #this is needed to make the equation non-singular
+                v[fixed_diag] = 1.0
+                partial_f_u[~free_mask_3D] = 0.0
+            
+            clean_equation()
 
         solver.factorize()
         psi = solver.solve()
-        
-        psi_residual = float((torch.matmul(psi,hessian_t) - partial_f_u).norm() / partial_f_u.norm())
-        print("psi error:", psi_residual)
+
+        if run_tests:
+            psi_residual = float((torch.matmul(psi,hessian_t) - partial_f_u).norm() / partial_f_u.norm())
+            print("psi error:", psi_residual)
         
         # 1 x 3n
         psi = psi.T
@@ -211,32 +212,32 @@ def main()->None:
 
         pyrxmesh_beam.update_stiffness(mesh, stiffness_attr, psi_attr, inner_gradient_attr, stiffness_gradient_attr)
 
-        psi_1d = psi.reshape(-1)
-        partial_r_x_cpu = torch.zeros((3 * beam_width * beam_height, stiffness_gradient.shape[0]),device=psi_1d.device)
+        if run_tests:
+            psi_1d = psi.reshape(-1)
+            partial_r_x_cpu = torch.zeros((3 * beam_width * beam_height, stiffness_gradient.shape[0]),device=psi_1d.device)
 
-        #vertex indices in every face
-        # T x 3
-        faces_lin = torch.as_tensor(mesh.faces().astype(np.int64), device=partial_r_x_cpu.device)
-        # T
-        stiffness_reshaped = torch.exp(stiffness.reshape(-1))
+            #vertex indices in every face
+            # T x 3
+            faces_lin = torch.as_tensor(mesh.faces().astype(np.int64), device=partial_r_x_cpu.device)
+            # T
+            stiffness_reshaped = torch.exp(stiffness.reshape(-1))
 
-        # build matrix explicitly
-        for f in range(stiffness_reshaped.shape[0]):
-            for c in range(3):
-                v = faces_lin[f, c]
-                for d in range(3):
-                    partial_r_x_cpu[3*v + d, f] = stiffness_reshaped[f] * gradient[v, d]
+            # build matrix explicitly
+            for f in range(stiffness_reshaped.shape[0]):
+                #for each vertex
+                for c in range(3):
+                    v = faces_lin[f, c]
+                    #for each dimension(x,y,z)
+                    for d in range(3):
+                        partial_r_x_cpu[3*v + d, f] = stiffness_reshaped[f] * gradient[v, d]
 
-        stiffness_gradient_correct = torch.matmul(psi_1d,partial_r_x_cpu)
-        stiffness_gradient_correct = stiffness_gradient_correct.unsqueeze(-1)
+            stiffness_gradient_correct = torch.matmul(psi_1d,partial_r_x_cpu)
+            stiffness_gradient_correct = stiffness_gradient_correct.unsqueeze(-1)
 
-        print("psi ", psi_1d)
-        print("partial_r_x_cpu", partial_r_x_cpu)
-        print("stiffness_gradient_correct: ", stiffness_gradient_correct)
-        print("stiffness_gradient: ", stiffness_gradient)
+            print("stiffness_gradient_correct: ", stiffness_gradient_correct)
+            print("stiffness_gradient: ", stiffness_gradient)
 
         lr = 1e-10
-        #print(stiffness_gradient)
         with torch.no_grad():
             stiffness.add_(-stiffness_gradient, alpha=lr)
         
