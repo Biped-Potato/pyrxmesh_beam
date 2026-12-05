@@ -8,9 +8,6 @@ import polyscope.imgui as psim
 import numpy as np
 import matplotlib.pyplot as plt
 
-import glob
-import os
-import nvidia
 from nvmath.sparse.advanced import (
     DirectSolver,
     DirectSolverMatrixType,
@@ -23,7 +20,7 @@ def main()->None:
     torch.cuda.set_device(0)
     ps.init()
 
-    beam_width = 10
+    beam_width = 6
     beam_height = 2
     beam_spacing = 1.0
 
@@ -71,8 +68,21 @@ def main()->None:
     
     gradient = torch.empty_like(coords,memory_format=torch.contiguous_format)
 
-    target_y = 200.0
+    offset = 0.3
 
+    target_point = coords[(beam_width) // 2].detach().clone().cpu()
+    target_y = target_point[1] + offset
+
+    ps.register_point_cloud("target point", np.array
+        ([
+            [
+                target_point[0],
+                target_y,
+                target_point[2]
+            ]
+        ])
+    )
+    
     coords_target_linear = torch.zeros_like(coords, device="cuda")
     coords_target_linear[(beam_width) // 2][0] = coords[(beam_width) // 2][0]
     coords_target_linear[(beam_width) // 2][1] = target_y
@@ -89,7 +99,50 @@ def main()->None:
 
     
     m1 = ps.register_surface_mesh("initial_mesh", coords.detach().cpu().numpy(), mesh.faces(), edge_width=1.0,edge_color=(0.0,0.0,0.0),enabled=False)
-    #m1.add_scalar_quantity("target point",coords_target_np_global.detach().cpu().numpy(),'vertices')
+    m1.add_scalar_quantity("target point", p_global[:, 0].cpu().numpy(), 'vertices')
+
+    #remove fixed values from a hessian
+    def clean_hessian(H, rhs=None):
+        #z values are zeroed and so are x, y and z for fixed vertices
+        free_mask_3D = torch.stack([free_mask, free_mask, torch.zeros_like(free_mask)], 1).reshape(-1)
+
+        #col, row tell which row and column a value is in respectively
+        crow, col = H.crow_indices(), H.col_indices()
+        #extract row indices from csr
+        row = torch.repeat_interleave(torch.arange(H.shape[0], device=crow.device), crow[1:] - crow[:-1])
+
+        #if either row or column for a value is fixed, zero it
+        fixed = ~free_mask_3D[row] | ~free_mask_3D[col]
+        fixed_diag  = fixed & (row == col)
+
+        def clean_equation():
+            v = H.values()
+            v[fixed] = 0.0
+            #this is needed to make the equation non-singular
+            v[fixed_diag] = 1.0
+            if rhs != None:
+                rhs[~free_mask_3D] = 0.0
+        
+        clean_equation()
+
+    #remove fixed values from a gradient
+    def clean_gradient(G):
+        G.mul_(free_mask.unsqueeze(-1))
+
+    options = DirectSolverOptions(
+        sparse_system_type=DirectSolverMatrixType.SYMMETRIC,
+        sparse_system_view=DirectSolverMatrixViewType.FULL
+    )
+
+    #reuse solver
+    loss = energy.evaluate(coordinates,derivatives=2)
+    hessian_rx = energy.hessian_view
+    hessian_t = hessian_rx.to_torch("device")
+    
+    rhs = torch.zeros((3 * beam_width * beam_height),device="cuda")
+    clean_hessian(hessian_t)
+    solver = DirectSolver(hessian_t, rhs, options=options)
+    solver.plan()
 
     #returns time and final energy
     def simulate(steps) -> tuple[float, float]:
@@ -102,17 +155,27 @@ def main()->None:
 
         start_event.record()
         for i in range(steps):
-            loss = energy.value_and_grad(coords,out=gradient,copy="never",gradient_mask=free_mask)
-            
+            loss = energy.evaluate(coordinates, derivatives=2)
+            gradient = energy.gradient_snapshot().to_torch("device")
+            hessian_rx = energy.hessian_view
+            hessian_t = hessian_rx.to_torch("device")
+
+            clean_gradient(gradient)
+            clean_hessian(hessian_t)
+
+            rhs.copy_(-gradient.reshape(-1))
+            solver.factorize()
+            dir = solver.solve().reshape(-1, 3)
+
             lr = 1.0
             tries_left = max_tries
             tolerance = 1e-7
             while tries_left > 0:
                 with torch.no_grad():
-                    coords.add_(gradient, alpha=-lr)
+                    coords.add_(dir, alpha=lr)
                     ls_loss = energy.evaluate(coordinates)
-                    if ls_loss >= loss.item() or abs(loss - ls_loss) < tolerance:
-                        coords.add_(-gradient, alpha=-lr)
+                    if ls_loss >= loss or abs(loss - ls_loss) < tolerance:
+                        coords.add_(-dir, alpha=lr)
                     else:
                         break
                     lr = lr / 2
@@ -127,38 +190,24 @@ def main()->None:
         end_event.synchronize()
 
         total_time = start_event.elapsed_time(end_event)
-        ending_energy = loss.item()
+        ending_energy = loss
         return (total_time, ending_energy)
 
-    inner_iterations = 1
+    inner_iterations = 10000
     outer_iterations = 10
 
-    options = DirectSolverOptions(
-        sparse_system_type=DirectSolverMatrixType.SYMMETRIC,
-        sparse_system_view=DirectSolverMatrixViewType.FULL,
-        #multithreading_lib=find_cudss_threading_lib(),
-    )
-
-    loss = energy.evaluate(coordinates,derivatives=2)
-    gradient = energy.gradient_snapshot().to_torch("device")
-    hessian_rx = energy.hessian_view
-    hessian_t = hessian_rx.to_torch("device")
-    
-
-    partial_f_u = torch.zeros((3 * beam_width * beam_height),device=hessian_t.device)
-    solver = DirectSolver(hessian_t, partial_f_u, options=options)
-    solver.plan()
-
-    run_tests = False
+    run_tests = True
 
     for i in range(outer_iterations):
         final_time, final_energy = simulate(inner_iterations)
 
         # n x 3 -> 1 x 3n
-        partial_f_u.copy_(torch.reshape(
+        #partial_f_u
+        partial_f_u = torch.reshape(
             torch.mul(p_global, torch.subtract(coords, coords_target_global)), 
             (-1,)
-        ))
+        )
+        rhs.copy_(partial_f_u)
 
         loss = energy.evaluate(coordinates, derivatives=2)
         gradient = energy.gradient_snapshot().to_torch("device")
@@ -166,28 +215,7 @@ def main()->None:
         
         # 3n x 3n
         hessian_t = hessian_rx.to_torch("device")
-
-        if run_tests:
-            #z values are zeroed and so are x, y and z for fixed vertices
-            free_mask_3D = torch.stack([free_mask, free_mask, torch.zeros_like(free_mask)], 1).reshape(-1)
-
-            #col, row tell which row and column a value is in respectively
-            crow, col = hessian_t.crow_indices(), hessian_t.col_indices()
-            #extract row indices from csr
-            row = torch.repeat_interleave(torch.arange(hessian_t.shape[0], device=crow.device), crow[1:] - crow[:-1])
-
-            #if either row or column for a value is fixed, zero it
-            fixed = ~free_mask_3D[row] | ~free_mask_3D[col]
-            fixed_diag  = fixed & (row == col)
-
-            def clean_equation():
-                v = hessian_t.values()
-                v[fixed] = 0.0
-                #this is needed to make the equation non-singular
-                v[fixed_diag] = 1.0
-                partial_f_u[~free_mask_3D] = 0.0
-            
-            clean_equation()
+        clean_hessian(hessian_t, rhs=rhs)
 
         solver.factorize()
         psi = solver.solve()
@@ -234,17 +262,18 @@ def main()->None:
             stiffness_gradient_correct = torch.matmul(psi_1d,partial_r_x_cpu)
             stiffness_gradient_correct = stiffness_gradient_correct.unsqueeze(-1)
 
-            print("stiffness_gradient_correct: ", stiffness_gradient_correct)
-            print("stiffness_gradient: ", stiffness_gradient)
-
-        lr = 1e-10
+            #print("stiffness_gradient_correct: ", stiffness_gradient_correct)
+            #print("stiffness_gradient: ", stiffness_gradient)
+            print((stiffness_gradient_correct - stiffness_gradient).norm())
+        lr = 1e-8
         with torch.no_grad():
-            stiffness.add_(-stiffness_gradient, alpha=lr)
+            stiffness.add_(stiffness_gradient, alpha=lr)
         
         print(f'inner time: {final_time},inner energy: {final_energy}, outer iteration: {i}')
 
     m = ps.register_surface_mesh("mesh", coords.detach().cpu().numpy(), mesh.faces(), edge_width=1.0,edge_color=(0.0,0.0,0.0))
-    m.add_scalar_quantity("boundary_condition",free_mask.detach().cpu().numpy(),'vertices')
+    m.add_scalar_quantity("boundary_condition", free_mask.detach().cpu().numpy(), 'vertices')
+    m.add_scalar_quantity("stiffness_values", stiffness.reshape(-1).detach().cpu().numpy(), 'faces',vminmax=(-5., 5.))
 
     ps.show()
 
