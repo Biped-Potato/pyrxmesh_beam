@@ -20,11 +20,11 @@ def main()->None:
     torch.cuda.set_device(0)
     ps.init()
 
-    beam_width = 6
-    beam_height = 2
+    beam_width = 12
+    beam_height = 4
     beam_spacing = 1.0
 
-    anim_offset = 10.0
+    anim_offset = 1.0
 
     mesh = rx.RXMeshStatic(*beam.generate_beam(beam_width, beam_height, beam_spacing))
 
@@ -42,7 +42,7 @@ def main()->None:
 
     stiffness = stiffness_attr.to_torch("device").detach().requires_grad_(True)
     with torch.no_grad():
-        stiffness.fill_(1.0)
+        stiffness.fill_(0.9)
     
     coords = coordinates.to_torch("device").detach().requires_grad_(True)
 
@@ -68,7 +68,7 @@ def main()->None:
     
     gradient = torch.empty_like(coords,memory_format=torch.contiguous_format)
 
-    offset = 0.3
+    offset = 0.8
 
     target_point = coords[(beam_width) // 2].detach().clone().cpu()
     target_y = target_point[1] + offset
@@ -88,6 +88,17 @@ def main()->None:
     coords_target_linear[(beam_width) // 2][1] = target_y
     coords_target_linear[(beam_width) // 2][2] = coords[(beam_width) // 2][2]
 
+    
+    ps.register_point_cloud("", np.array
+            ([
+                [
+                    target_point[0],
+                    target_point[1],
+                    target_point[2]
+                ]
+            ])
+        )
+    
     p = torch.zeros_like(coords, device="cuda")
     p[(beam_width) // 2][0] = 1
     p[(beam_width) // 2][1] = 1
@@ -101,6 +112,7 @@ def main()->None:
     m1 = ps.register_surface_mesh("initial_mesh", coords.detach().cpu().numpy(), mesh.faces(), edge_width=1.0,edge_color=(0.0,0.0,0.0),enabled=False)
     m1.add_scalar_quantity("target point", p_global[:, 0].cpu().numpy(), 'vertices')
 
+    
     #remove fixed values from a hessian
     def clean_hessian(H, rhs=None):
         #z values are zeroed and so are x, y and z for fixed vertices
@@ -145,7 +157,7 @@ def main()->None:
     solver.plan()
 
     #returns time and final energy
-    def simulate(steps) -> tuple[float, float]:
+    def simulate_inner(steps) -> tuple[float, float]:
         with torch.no_grad():
             coords.copy_(initial_coords)
         max_tries = 100
@@ -174,10 +186,17 @@ def main()->None:
                 with torch.no_grad():
                     coords.add_(dir, alpha=lr)
                     ls_loss = energy.evaluate(coordinates)
-                    if ls_loss >= loss or abs(loss - ls_loss) < tolerance:
+                    
+                    #check whether our loss improved and stop the line serach otherwise
+                    if ls_loss >= loss:
                         coords.add_(-dir, alpha=lr)
                     else:
                         break
+
+                    #stop line search if the change in energy is too small to consider
+                    if abs(loss - ls_loss) < tolerance:
+                        break
+                    
                     lr = lr / 2
                     tries_left -= 1
             else:
@@ -193,16 +212,16 @@ def main()->None:
         ending_energy = loss
         return (total_time, ending_energy)
 
-    inner_iterations = 10000
-    outer_iterations = 10
+    inner_iterations = 10
 
     run_tests = True
 
-    for i in range(outer_iterations):
-        final_time, final_energy = simulate(inner_iterations)
+    #returns time and final inner energy
+    def simulate_outer(i) -> tuple[float, float]:
+        final_time, final_energy = simulate_inner(inner_iterations)
 
         # n x 3 -> 1 x 3n
-        #partial_f_u
+        #partial_f_u(the selection matrix here might be wrong)
         partial_f_u = torch.reshape(
             torch.mul(p_global, torch.subtract(coords, coords_target_global)), 
             (-1,)
@@ -222,17 +241,14 @@ def main()->None:
 
         if run_tests:
             psi_residual = float((torch.matmul(psi,hessian_t) - partial_f_u).norm() / partial_f_u.norm())
-            print("psi error:", psi_residual)
+            if psi_residual >= 1e-5:
+                raise Exception("Cholesky solver produced innacurate result for PSI")
         
         # 1 x 3n
         psi = psi.T
-        #psi_correct = psi_correct.T
         # n x 3
         psi = torch.reshape(psi, (-1,3))
-        #psi_correct = torch.reshape(psi_correct, (-1,3))
 
-        
-        
         psi_attr.from_torch_copy(psi, target="device")
         inner_gradient_attr.from_torch_copy(gradient, target="device")
         stiffness_gradient = stiffness_gradient_attr.to_torch()
@@ -262,19 +278,59 @@ def main()->None:
             stiffness_gradient_correct = torch.matmul(psi_1d,partial_r_x_cpu)
             stiffness_gradient_correct = stiffness_gradient_correct.unsqueeze(-1)
 
-            #print("stiffness_gradient_correct: ", stiffness_gradient_correct)
-            #print("stiffness_gradient: ", stiffness_gradient)
-            print((stiffness_gradient_correct - stiffness_gradient).norm())
-        lr = 1e-8
+            multiplication_error = float((stiffness_gradient_correct - stiffness_gradient).norm())
+            if multiplication_error >= 1e-5:
+                raise Exception(f"Matrix multiplication produced innacurate results, error: {multiplication_error:.12g}")
+
+        #print(stiffness_gradient)
+        #print(stiffness.detach().cpu().numpy())
+        lr = 0.5 
         with torch.no_grad():
             stiffness.add_(stiffness_gradient, alpha=lr)
-        
+        #print(stiffness.detach().cpu().numpy())
+
         print(f'inner time: {final_time},inner energy: {final_energy}, outer iteration: {i}')
+        return (final_time, final_energy)
 
     m = ps.register_surface_mesh("mesh", coords.detach().cpu().numpy(), mesh.faces(), edge_width=1.0,edge_color=(0.0,0.0,0.0))
     m.add_scalar_quantity("boundary_condition", free_mask.detach().cpu().numpy(), 'vertices')
-    m.add_scalar_quantity("stiffness_values", stiffness.reshape(-1).detach().cpu().numpy(), 'faces',vminmax=(-5., 5.))
 
+    #update coordinates and scalar quantities
+    def update_display() -> None:
+        m.update_vertex_positions(coords.detach().cpu().numpy())
+        m.add_scalar_quantity("stiffness_values", stiffness.reshape(-1).detach().cpu().numpy(), 'faces')
+
+    update_display()
+
+    outer_iterations = 10
+    outer_remaining = 0
+    outer_count = 0
+    status = "idle"
+
+    #update
+    def callback() -> None:
+        nonlocal outer_iterations, outer_remaining, outer_count, status
+
+        if psim.Button("Run inner problem"):
+            final_time, final_energy = simulate_inner(inner_iterations)
+            update_display()
+            status = f"inner: {final_time:.1f} ms, energy {final_energy:.6g}"
+
+        _, outer_iterations = psim.InputInt("outer iterations", outer_iterations)
+
+        if psim.Button("Run inner + outer"):
+            outer_remaining = outer_iterations
+
+        if outer_remaining > 0:
+            final_time, final_energy = simulate_outer(outer_count)
+            outer_count += 1
+            outer_remaining -= 1
+            update_display()
+            status = f"outer iteration {outer_count} ({outer_remaining} left): inner energy {final_energy:.6g}"
+
+        psim.TextUnformatted(status)
+
+    ps.set_user_callback(callback)
     ps.show()
 
 if __name__ == "__main__":
