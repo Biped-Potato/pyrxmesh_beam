@@ -42,7 +42,7 @@ def main()->None:
 
     stiffness = stiffness_attr.to_torch("device").detach().requires_grad_(True)
     with torch.no_grad():
-        stiffness.fill_(0.9)
+        stiffness.fill_(1e-5)
     
     coords = coordinates.to_torch("device").detach().requires_grad_(True)
 
@@ -68,11 +68,15 @@ def main()->None:
     
     gradient = torch.empty_like(coords,memory_format=torch.contiguous_format)
 
-    offset = 0.8
+    offset = 0.6
 
-    target_point = coords[(beam_width) // 2].detach().clone().cpu()
+    #global to linear contains at the i index the index in the global array that corresponds to the linear array 
+    target_index_linear = beam_width // 2
+    target_index_global = mesh.global_to_linear(rx.ElementKind.Vertex)[target_index_linear]
+
+    target_point = coords[target_index_global].detach().clone().cpu()
     target_y = target_point[1] + offset
-
+    
     ps.register_point_cloud("target point", np.array
         ([
             [
@@ -82,14 +86,15 @@ def main()->None:
             ]
         ])
     )
-    
-    coords_target_linear = torch.zeros_like(coords, device="cuda")
-    coords_target_linear[(beam_width) // 2][0] = coords[(beam_width) // 2][0]
-    coords_target_linear[(beam_width) // 2][1] = target_y
-    coords_target_linear[(beam_width) // 2][2] = coords[(beam_width) // 2][2]
+
+    #global indices
+    coords_target = torch.zeros_like(coords, device="cuda")
+    coords_target[target_index_global][0] = target_point[0]
+    coords_target[target_index_global][1] = target_y
+    coords_target[target_index_global][2] = target_point[2]
 
     
-    ps.register_point_cloud("", np.array
+    ps.register_point_cloud("starting target point", np.array
             ([
                 [
                     target_point[0],
@@ -98,19 +103,15 @@ def main()->None:
                 ]
             ])
         )
-    
+
+    #global indices
     p = torch.zeros_like(coords, device="cuda")
-    p[(beam_width) // 2][0] = 1
-    p[(beam_width) // 2][1] = 1
-    p[(beam_width) // 2][2] = 1
-
-
-    coords_target_global = coords_target_linear[mesh.linear_to_global(rx.ElementKind.Vertex)]
-    p_global = p[mesh.linear_to_global(rx.ElementKind.Vertex)]
-
+    p[target_index_global][0] = 1
+    p[target_index_global][1] = 1
+    p[target_index_global][2] = 1
     
     m1 = ps.register_surface_mesh("initial_mesh", coords.detach().cpu().numpy(), mesh.faces(), edge_width=1.0,edge_color=(0.0,0.0,0.0),enabled=False)
-    m1.add_scalar_quantity("target point", p_global[:, 0].cpu().numpy(), 'vertices')
+    m1.add_scalar_quantity("target point", p[:, 0].cpu().numpy(), 'vertices')
 
     
     #remove fixed values from a hessian
@@ -160,7 +161,7 @@ def main()->None:
     def simulate_inner(steps) -> tuple[float, float]:
         with torch.no_grad():
             coords.copy_(initial_coords)
-        max_tries = 100
+        max_tries = 15
 
         start_event = torch.cuda.Event(enable_timing=True)
         end_event = torch.cuda.Event(enable_timing=True)
@@ -214,7 +215,7 @@ def main()->None:
 
     inner_iterations = 10
 
-    run_tests = True
+    run_tests = False
 
     #returns time and final inner energy
     def simulate_outer(i) -> tuple[float, float]:
@@ -223,7 +224,7 @@ def main()->None:
         # n x 3 -> 1 x 3n
         #partial_f_u(the selection matrix here might be wrong)
         partial_f_u = torch.reshape(
-            torch.mul(p_global, torch.subtract(coords, coords_target_global)), 
+            torch.mul(p, torch.subtract(coords_target,torch.mul(p,coords))), 
             (-1,)
         )
         rhs.copy_(partial_f_u)
@@ -284,7 +285,7 @@ def main()->None:
 
         #print(stiffness_gradient)
         #print(stiffness.detach().cpu().numpy())
-        lr = 0.5 
+        lr = 1e2
         with torch.no_grad():
             stiffness.add_(stiffness_gradient, alpha=lr)
         #print(stiffness.detach().cpu().numpy())
@@ -294,7 +295,8 @@ def main()->None:
 
     m = ps.register_surface_mesh("mesh", coords.detach().cpu().numpy(), mesh.faces(), edge_width=1.0,edge_color=(0.0,0.0,0.0))
     m.add_scalar_quantity("boundary_condition", free_mask.detach().cpu().numpy(), 'vertices')
-
+    m.add_scalar_quantity("target point", p[:, 0].cpu().numpy(), 'vertices')
+    
     #update coordinates and scalar quantities
     def update_display() -> None:
         m.update_vertex_positions(coords.detach().cpu().numpy())
