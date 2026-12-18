@@ -42,7 +42,7 @@ def main()->None:
 
     stiffness = stiffness_attr.to_torch("device").detach().requires_grad_(True)
     with torch.no_grad():
-        stiffness.fill_(1e-5)
+        stiffness.fill_(1.0)
     
     coords = coordinates.to_torch("device").detach().requires_grad_(True)
 
@@ -73,7 +73,7 @@ def main()->None:
     #global to linear contains at the i index the index in the global array that corresponds to the linear array 
     target_index_linear = beam_width // 2
     target_index_global = mesh.global_to_linear(rx.ElementKind.Vertex)[target_index_linear]
-
+    
     target_point = coords[target_index_global].detach().clone().cpu()
     target_y = target_point[1] + offset
     
@@ -255,7 +255,7 @@ def main()->None:
         stiffness_gradient = stiffness_gradient_attr.to_torch()
         stiffness_gradient.zero_()
 
-        pyrxmesh_beam.update_stiffness(mesh, stiffness_attr, psi_attr, inner_gradient_attr, stiffness_gradient_attr)
+        pyrxmesh_beam.update_stiffness(mesh, stiffness_attr, psi_attr, inner_gradient_attr, stiffness_gradient_attr, rest_shape, coordinates)
 
         if run_tests:
             psi_1d = psi.reshape(-1)
@@ -285,7 +285,7 @@ def main()->None:
 
         #print(stiffness_gradient)
         #print(stiffness.detach().cpu().numpy())
-        lr = 1e2
+        lr = 1e-6
         with torch.no_grad():
             stiffness.add_(stiffness_gradient, alpha=lr)
         #print(stiffness.detach().cpu().numpy())

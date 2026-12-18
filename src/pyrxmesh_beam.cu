@@ -13,27 +13,77 @@ void update_stiffness(
     py::object stiffness_obj,
     py::object psi_obj,
     py::object inner_grad_obj,
-    py::object stiffness_grad_obj
+    py::object stiffness_grad_obj,
+    py::object rest_coords_obj,
+    py::object coords_obj
 ) {
     auto stiffness = pyrxmesh::face_attribute<T>(stiffness_obj);
-    auto inner_gradient = pyrxmesh::vertex_attribute<T>(inner_grad_obj);
+    //auto inner_gradient = pyrxmesh::vertex_attribute<T>(inner_grad_obj);
     auto stiffness_gradient = pyrxmesh::face_attribute<T>(stiffness_grad_obj);
     auto psi = pyrxmesh::vertex_attribute<T>(psi_obj);
+    auto rest_shape = pyrxmesh::face_attribute<T>(rest_coords_obj);
+    auto coordinates = pyrxmesh::vertex_attribute<T>(coords_obj); 
 
     pyrxmesh::for_each<Op::FV, 256>(
         mesh_obj, 
-        [stiffness, inner_gradient, stiffness_gradient, psi] __device__ (const FaceHandle& fh, const VertexIterator & iter) mutable {
-            T stiffness_t = expf(stiffness(fh, 0));
+        [stiffness, rest_shape, coordinates, stiffness_gradient, psi] __device__ (const FaceHandle& fh, const VertexIterator & iter) mutable {
 
+            using ActiveT = rxmesh::Scalar<T,1,false>;
+            
             const VertexHandle v0 = iter[0];
             const VertexHandle v1 = iter[1];
             const VertexHandle v2 = iter[2];
             
-            T partial_0 = inner_gradient.to_eigen<3>(v0).dot(psi.to_eigen<3>(v0)) * stiffness_t;
-            T partial_1 = inner_gradient.to_eigen<3>(v1).dot(psi.to_eigen<3>(v1)) * stiffness_t;
-            T partial_2 = inner_gradient.to_eigen<3>(v2).dot(psi.to_eigen<3>(v2)) * stiffness_t;
+            assert(v0.is_valid() && v1.is_valid() && v2.is_valid());
+
+            Eigen::Vector3<ActiveT> ar_3d = coordinates.to_eigen<3>(v0);
+            Eigen::Vector3<ActiveT> br_3d = coordinates.to_eigen<3>(v1);
+            Eigen::Vector3<ActiveT> cr_3d = coordinates.to_eigen<3>(v2);
             
+            Eigen::Vector2<ActiveT> a_2d(ar_3d[0],ar_3d[1]);
+            Eigen::Vector2<ActiveT> b_2d(br_3d[0],br_3d[1]);
+            Eigen::Vector2<ActiveT> c_2d(cr_3d[0],cr_3d[1]);
+
+
+            // Triangle flipped?
+            Eigen::Matrix<ActiveT, 2, 2> M = col_mat(b_2d - a_2d, c_2d - a_2d);
+
+
+            if (M.determinant() <= 0.0) {
+                using PassiveT = PassiveType<ActiveT>;
+                return ActiveT(std::numeric_limits<PassiveT>::max());
+            }
+
+            // Get constant 2D rest shape and area of triangle t
+            Eigen::Matrix<T, 2, 2> Mr;
+            
+            Mr(0,0) = rest_shape(fh, 0);
+            Mr(1,0) = rest_shape(fh, 1);
+            Mr(0,1) = rest_shape(fh, 2);
+            Mr(1,1) = rest_shape(fh, 3);
+
+            const T A = T(0.5) * Mr.determinant();
+
+            // Compute symmetric Dirichlet energy
+            Eigen::Matrix<ActiveT, 2, 2> J = M * Mr.inverse();
+
+            ActiveT e = expf(stiffness(fh, 0)) * A * (J.squaredNorm() + J.inverse().squaredNorm());
+            
+            Eigen::Vector3<T> del_v0(e.grad()[0], e.grad()[1], e.grad()[2]);
+            Eigen::Vector3<T> del_v1(e.grad()[3], e.grad()[4], e.grad()[5]);
+            Eigen::Vector3<T> del_v2(e.grad()[6], e.grad()[7], e.grad()[8]);
+
+            T partial_0 = del_v0.dot(psi.to_eigen<3>(v0));
+            T partial_1 = del_v1.dot(psi.to_eigen<3>(v1));
+            T partial_2 = del_v2.dot(psi.to_eigen<3>(v2));
+
+            printf("\n stiffness_gradient %f partial_0 %f partial_1 %f partial_2 %f", 
+                stiffness_gradient(fh,0),
+                partial_0, partial_1, partial_2
+            );
+
             stiffness_gradient(fh, 0) = stiffness_gradient(fh, 0) + partial_0 + partial_1 + partial_2;
+            
         }
     );
 }
@@ -165,7 +215,9 @@ PYBIND11_MODULE(_pyrxmesh_beam, m)
         py::arg("stiffness"),
         py::arg("psi"),
         py::arg("inner_grad"),
-        py::arg("stiffness_grad")
+        py::arg("stiffness_grad"),
+        py::arg("rest_shape"),
+        py::arg("coords")
     );
 
     m.def(
